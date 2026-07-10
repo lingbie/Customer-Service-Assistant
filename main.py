@@ -18,14 +18,30 @@ except ImportError:
 
 def main():
     import argparse
+    from logging.handlers import RotatingFileHandler
+    from pathlib import Path
 
     from config import config
 
-    # 配置日志
+    # 配置日志 — 控制台 + 文件轮转
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+
+    log_dir = Path("logs")
+    log_dir.mkdir(exist_ok=True)
+    file_handler = RotatingFileHandler(
+        log_dir / "app.log",
+        maxBytes=10 * 1024 * 1024,  # 10MB
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    )
+    logging.getLogger().addHandler(file_handler)
+
     logger = logging.getLogger(__name__)
 
     try:
@@ -34,6 +50,10 @@ def main():
         logger.error("配置校验失败: %s", e)
         print(f"\n[错误] 启动失败: {e}\n", file=sys.stderr)
         sys.exit(1)
+
+    # 初始化 RAG 知识库（在解析参数前完成，确保 config 已就绪）
+    from rag import init_rag
+    init_rag()
 
     parser = argparse.ArgumentParser(description="电商客服 AI 助手")
     parser.add_argument(

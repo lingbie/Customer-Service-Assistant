@@ -5,6 +5,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+# 项目根目录（config.py 所在目录）
+PROJECT_ROOT = Path(__file__).resolve().parent
+
 
 @dataclass
 class AppConfig:
@@ -12,13 +15,13 @@ class AppConfig:
 
     # ── LLM 连接配置 ──
     api_key: str = field(
-        default_factory=lambda: os.environ.get("LLM_API_KEY", "ollama")
+        default_factory=lambda: os.environ.get("LLM_API_KEY", "")
     )
     base_url: str = field(
-        default_factory=lambda: os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
+        default_factory=lambda: os.environ.get("LLM_BASE_URL", "https://api.siliconflow.cn/v1")
     )
     model: str = field(
-        default_factory=lambda: os.environ.get("LLM_MODEL", "qwen2:7b")
+        default_factory=lambda: os.environ.get("LLM_MODEL", "zai-org/GLM-5.2")
     )
 
     # ── 生成参数 ──
@@ -26,7 +29,7 @@ class AppConfig:
     context_length: int = 32768
 
     # ── 存储配置 ──
-    save_dir: str = "sessions"
+    save_dir: str = "storage/sessions"
 
     # ── Web 服务配置 ──
     port: int = 5000
@@ -35,6 +38,19 @@ class AppConfig:
     )
 
     max_input_length: int = 2000  # 单条消息最大字符数
+
+    # ── RAG / 知识库配置 ──
+    embedding_api_key: str = field(
+        default_factory=lambda: os.environ.get("EMBEDDING_API_KEY", "")
+    )
+    embedding_base_url: str = "https://api.siliconflow.cn/v1"
+    embedding_model: str = "BAAI/bge-m3"
+    rag_top_k: int = 3
+    rag_enabled: bool = field(
+        default_factory=lambda: os.environ.get("RAG_ENABLED", "true").lower() != "false"
+    )
+    knowledge_dir: str = "knowledge"
+    chroma_dir: str = "storage/chroma_db"
 
     # ── 实体提取正则 ──
     entity_patterns: dict = field(default_factory=lambda: {
@@ -92,6 +108,12 @@ class AppConfig:
             raise ValueError(f"max_input_length 必须在 1-10000 之间，当前值: {self.max_input_length}")
         if self.context_length < 512:
             raise ValueError(f"context_length 至少为 512，当前值: {self.context_length}")
+        # RAG 配置校验
+        if self.rag_enabled and not self.embedding_api_key:
+            raise ValueError(
+                "RAG 已启用但 EMBEDDING_API_KEY 未设置，"
+                "请在环境变量或 .env 文件中配置（可设为 RAG_ENABLED=false 禁用 RAG）"
+            )
 
 
 # 全局配置实例

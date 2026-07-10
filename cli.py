@@ -69,7 +69,9 @@ def run():
         try:
             print("助手: ", end="", flush=True)
             collected: List[str] = []
-            for content in chat_completion(pending_messages, slots, stream=True):
+            response_gen, intent = chat_completion(pending_messages, slots, stream=True)
+            print(f"[意图: {intent}] ", end="", flush=True)
+            for content in response_gen:
                 print(content, end="", flush=True)
                 collected.append(content)
             print()

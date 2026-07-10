@@ -1,0 +1,15 @@
+version: "3.8"
+
+services:
+  ecommerce-cs:
+    build: .
+    ports:
+      - "5000:5000"
+    env_file:
+      - .env
+    volumes:
+      - ./storage/sessions:/app/storage/sessions
+      - ./storage/chroma_db:/app/storage/chroma_db
+      - ./logs:/app/logs
+      - ./knowledge:/app/knowledge
+    restart: unless-stopped

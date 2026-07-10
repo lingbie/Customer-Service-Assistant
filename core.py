@@ -4,9 +4,10 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple
 
 import httpx
 from httpx import HTTPTransport
@@ -14,21 +15,27 @@ from httpx import HTTPTransport
 for key in ['http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY']:
     os.environ.pop(key, None)
 
-from openai import OpenAI
+from openai import OpenAI, APIError, APITimeoutError, APIConnectionError
 
-from config import config
+from config import config, PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
 
-# ── OpenAI 客户端 ──
+# ── OpenAI 客户端（含超时控制） ──
 
 transport = HTTPTransport(proxy=None)
 
 client = OpenAI(
     api_key=config.api_key,
     base_url=config.base_url,
+    timeout=30.0,
     http_client=httpx.Client(transport=transport),
 )
+
+# ── 重试配置 ──
+MAX_RETRIES = 3
+RETRY_BACKOFF_BASE = 1.0  # 秒
+RETRYABLE_ERRORS = (APITimeoutError, APIConnectionError)
 
 # ── Token 计数 ──
 
@@ -150,7 +157,7 @@ def _session_path(session_id: str) -> Path:
     safe_id = _sanitize_session_id(session_id)
     if not safe_id:
         raise ValueError(f"无效的 session_id: {session_id!r}")
-    save_dir = Path(config.save_dir)
+    save_dir = PROJECT_ROOT / config.save_dir
     full_path = (save_dir / f"{safe_id}.json").resolve()
     if save_dir.resolve() not in full_path.parents and full_path != save_dir.resolve():
         raise ValueError(
@@ -188,7 +195,7 @@ def save_session(
     session_id: Optional[str] = None,
 ) -> str:
     """保存会话"""
-    save_dir = Path(config.save_dir)
+    save_dir = PROJECT_ROOT / config.save_dir
     save_dir.mkdir(parents=True, exist_ok=True)
     if session_id is None:
         session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -201,10 +208,30 @@ def save_session(
 
 def list_sessions() -> List[str]:
     """列出所有会话"""
-    save_dir = Path(config.save_dir)
+    save_dir = PROJECT_ROOT / config.save_dir
     if not save_dir.exists():
         return []
     return sorted([f.stem for f in save_dir.glob("*.json") if f.stem])
+
+
+def delete_session(session_id: str) -> bool:
+    """删除指定会话文件
+
+    Args:
+        session_id: 会话 ID
+
+    Returns:
+        True 表示删除成功，False 表示文件不存在
+
+    Raises:
+        ValueError: session_id 非法
+    """
+    path = _session_path(session_id)
+    if path.exists():
+        path.unlink()
+        logger.info("已删除会话: %s", session_id)
+        return True
+    return False
 
 
 def get_session_title(messages: List[Dict]) -> str:
@@ -221,50 +248,116 @@ def get_session_title(messages: List[Dict]) -> str:
 # ── LLM 调用 ──
 
 
+def _get_last_user_message(messages: List[Dict]) -> Optional[str]:
+    """获取最后一条用户消息的内容"""
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            return msg.get("content", "")
+    return None
+
+
 def chat_completion(
     messages: List[Dict],
     slots: Dict[str, str],
     stream: bool = True,
-) -> Any:
-    """调用 LLM，支持流式和非流式
+) -> Tuple[Any, str]:
+    """调用 LLM，支持流式和非流式，集成 RAG 知识库检索和意图路由
 
-    [FIXED] 统一 LLM 调用入口，app.py 和 cli.py 共用
-    Returns: stream=True 时返回 generator，否则返回完整响应字符串
+    Returns:
+        (response, intent): stream=True 时 response 为 generator，否则为字符串；
+                            intent 为识别出的意图类别
     """
+    from router import classify_intent, is_direct_response_intent, get_human_transfer_response
+
+    # 意图识别
+    user_query = _get_last_user_message(messages)
+    intent = classify_intent(user_query or "")
+
+    # 直接回复意图（如转人工），跳过 LLM 调用
+    if is_direct_response_intent(intent):
+        response_text = get_human_transfer_response()
+        if stream:
+            def _direct_gen():
+                yield response_text
+            return _direct_gen(), intent
+        return response_text, intent
+
     # 构建消息（注入槽位信息）
     messages_for_llm = messages.copy()
     slots_msg = build_slots_message(slots)
     if slots_msg:
         messages_for_llm.insert(1, slots_msg)
 
+    # RAG 检索：从知识库获取相关信息
+    from rag import retrieve_context
+    if user_query:
+        rag_context = retrieve_context(user_query)
+        if rag_context:
+            rag_msg = {
+                "role": "system",
+                "content": (
+                    "以下是来自知识库的参考信息，请优先基于这些信息准确回答用户问题。"
+                    "如果参考信息不足以回答，再结合你自身的知识补充：\n\n"
+                    + rag_context
+                ),
+            }
+            # 插入到 system prompt 之后、槽位信息之前
+            insert_pos = 2 if slots_msg else 1
+            messages_for_llm.insert(insert_pos, rag_msg)
+
     if stream:
-        return _stream_response(messages_for_llm)
+        return _stream_response(messages_for_llm), intent
     else:
-        return _sync_response(messages_for_llm)
+        return _sync_response(messages_for_llm), intent
 
 
 def _sync_response(messages: List[Dict]) -> str:
-    """非流式调用"""
-    response = client.chat.completions.create(
-        model=config.model,
-        messages=messages,
-        max_tokens=config.max_tokens,
-        stream=False,
-    )
-    return response.choices[0].message.content or ""
+    """非流式调用（含重试机制）"""
+    last_error = None
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = client.chat.completions.create(
+                model=config.model,
+                messages=messages,
+                max_tokens=config.max_tokens,
+                stream=False,
+            )
+            return response.choices[0].message.content or ""
+        except RETRYABLE_ERRORS as e:
+            last_error = e
+            wait = RETRY_BACKOFF_BASE * (2 ** attempt)
+            logger.warning("LLM 调用失败 (attempt %d/%d): %s, %0.1fs 后重试",
+                           attempt + 1, MAX_RETRIES, type(e).__name__, wait)
+            time.sleep(wait)
+        except APIError:
+            raise  # 4xx 等不可重试错误直接抛出
+    raise last_error  # type: ignore
 
 
-def _stream_response(messages: List[Dict]):
-    """流式调用生成器"""
-    stream = client.chat.completions.create(
-        model=config.model,
-        messages=messages,
-        max_tokens=config.max_tokens,
-        stream=True,
-    )
-    for chunk in stream:
-        if chunk.choices[0].delta.content:
-            yield chunk.choices[0].delta.content
+def _stream_response(messages: List[Dict]) -> Generator[str, None, None]:
+    """流式调用生成器（含重试机制）"""
+    last_error = None
+    for attempt in range(MAX_RETRIES):
+        try:
+            stream = client.chat.completions.create(
+                model=config.model,
+                messages=messages,
+                max_tokens=config.max_tokens,
+                stream=True,
+            )
+            for chunk in stream:
+                if chunk.choices[0].delta.content:
+                    yield chunk.choices[0].delta.content
+            return  # 成功完成，直接返回
+        except RETRYABLE_ERRORS as e:
+            last_error = e
+            wait = RETRY_BACKOFF_BASE * (2 ** attempt)
+            logger.warning("LLM 流式调用失败 (attempt %d/%d): %s, %0.1fs 后重试",
+                           attempt + 1, MAX_RETRIES, type(e).__name__, wait)
+            time.sleep(wait)
+        except APIError:
+            raise
+    raise last_error  # type: ignore
 
 
 def validate_input(text: str) -> Optional[str]:
